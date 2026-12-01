@@ -1,6 +1,7 @@
 """Emby server device. :copyright: (c) 2026 by Meir Miyara. :license: MPL-2.0"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
@@ -33,6 +34,8 @@ class EmbyServer(PollingDevice):
         self._server_os: str = ""
         self._sessions: dict[str, dict[str, Any]] = {}
         self._known_device_ids: set[str] = set()
+        self._connect_lock = asyncio.Lock()
+        self._client_lock = asyncio.Lock()
 
     @property
     def identifier(self) -> str:
@@ -89,23 +92,39 @@ class EmbyServer(PollingDevice):
         session = self._sessions.get(device_id)
         return session.get("Id") if session else None
 
-    async def establish_connection(self) -> EmbyClient:
-        if self._client:
-            await self._client.close()
-        self._client = EmbyClient(self._device_config.server_url, self._device_config.api_key)
-        await self._client.connect()
+    async def connect(self) -> bool:
+        async with self._connect_lock:
+            return await super().connect()
 
-        if not await self._client.test_connection():
-            await self._client.close()
-            self._client = None
-            raise ConnectionError(f"Cannot reach Emby server at {self._device_config.server_url}")
+    async def _open_client(self) -> bool:
+        async with self._client_lock:
+            client = EmbyClient(self._device_config.server_url, self._device_config.api_key)
+            try:
+                await client.connect()
+                if not await client.test_connection():
+                    await client.close()
+                    return False
+                server_info = await client.get_server_info()
+            except BaseException:
+                await client.close()
+                raise
+            previous, self._client = self._client, client
+            if previous:
+                await previous.close()
 
-        server_info = await self._client.get_server_info()
         if server_info:
             self._server_name = server_info.get("ServerName", "Emby Server")
             self._server_version = server_info.get("Version", "Unknown")
             self._server_os = server_info.get("OperatingSystemDisplayName", "") or server_info.get("OperatingSystem", "Unknown")
             _LOG.info("[%s] Connected to %s v%s (%s)", self.log_id, self._server_name, self._server_version, self._server_os)
+        return True
+
+    async def establish_connection(self) -> EmbyClient | None:
+        if not await self._open_client():
+            _LOG.warning("[%s] Cannot reach Emby server, will keep retrying", self.log_id)
+            self._state = "UNAVAILABLE"
+            self.push_update()
+            return None
 
         try:
             await self._update_state()
@@ -116,11 +135,18 @@ class EmbyServer(PollingDevice):
         return self._client
 
     async def poll_device(self) -> None:
-        if not self._client:
-            return
+        if not self._client or self._state == "UNAVAILABLE":
+            try:
+                if not await self._open_client():
+                    return
+            except Exception as err:
+                _LOG.debug("[%s] Reconnect failed: %s", self.log_id, err)
+                return
+            _LOG.info("[%s] Reconnected", self.log_id)
         try:
             await self._update_state()
             self._create_dynamic_entities()
+            self._state = "ON"
             self.push_update()
         except Exception as err:
             _LOG.debug("[%s] Poll error: %s", self.log_id, err)
@@ -129,12 +155,14 @@ class EmbyServer(PollingDevice):
                 self.events.emit(DeviceEvents.DISCONNECTED, self.identifier)
 
     async def disconnect(self) -> None:
-        if self._client:
-            await self._client.close()
-            self._client = None
-        self._sessions.clear()
-        self._state = "UNAVAILABLE"
-        await super().disconnect()
+        async with self._connect_lock:
+            self._sessions.clear()
+            self._state = "UNAVAILABLE"
+            await super().disconnect()
+            async with self._client_lock:
+                if self._client:
+                    await self._client.close()
+                    self._client = None
 
     async def _update_state(self) -> None:
         sessions_list = await self._client.get_sessions(self._device_config.user_id)

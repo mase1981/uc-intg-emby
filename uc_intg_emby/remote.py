@@ -1,6 +1,7 @@
 """Emby remote entity. :copyright: (c) 2026 by Meir Miyara. :license: MPL-2.0"""
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, TYPE_CHECKING
 
@@ -171,16 +172,28 @@ class EmbyRemote(RemoteEntity):
             if not command:
                 return StatusCodes.BAD_REQUEST
             cmd_params = params.get("params", {}) if params else {}
-            return await self._dispatch_command(command, cmd_params)
+            repeat = max(1, int(params.get("repeat", 1) or 1))
+            return await self._dispatch_all([command] * repeat, params, cmd_params)
 
         if cmd_id == remote.Commands.SEND_CMD_SEQUENCE:
-            for command in (params.get("sequence", []) if params else []):
-                result = await self._dispatch_command(command)
-                if result != StatusCodes.OK:
-                    return result
-            return StatusCodes.OK
+            sequence = params.get("sequence", []) if params else []
+            if isinstance(sequence, str):
+                sequence = sequence.split(",")
+            return await self._dispatch_all([str(c).strip() for c in sequence], params or {})
 
         return StatusCodes.NOT_IMPLEMENTED
+
+    async def _dispatch_all(
+        self, commands: list[str], params: dict[str, Any], cmd_params: dict[str, Any] | None = None
+    ) -> StatusCodes:
+        delay = int(params.get("delay", 0) or 0) / 1000
+        for index, command in enumerate(commands):
+            result = await self._dispatch_command(command, cmd_params)
+            if result != StatusCodes.OK:
+                return result
+            if delay and index < len(commands) - 1:
+                await asyncio.sleep(delay)
+        return StatusCodes.OK
 
     async def _dispatch_command(
         self, command: str, params: dict[str, Any] | None = None
